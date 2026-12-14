@@ -1,4 +1,7 @@
 # 🐻 Arduino Automatic Pet Feeder
+
+[Watch the demo video] (https://www.youtube.com/watch?v=8VkPwFwdPps)
+
 An Arduino-based automatic pet feeder designed to provide a reliable, customizable, and user-friendly feeding experience through the integration of hardware, software, IoT connectivity, and mechanical components.
 Project Overview
 This project was developed as part of the Embedded Systems course (ECE 5731) at Oakland University. The objective was to design and develop a fully functional automatic pet feeder capable of dispensing food based on user-defined feeding schedules and portion sizes.
