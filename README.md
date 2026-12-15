@@ -5,6 +5,7 @@
 An Arduino-based automatic pet feeder designed to provide a reliable, customizable, and user-friendly feeding experience through the integration of hardware, software, IoT connectivity, and mechanical components.
 
 Project Overview
+
 This project was developed as part of the Fundamentals of Embedded Systems Design course (ECE 5731) at Oakland University. The objective was to design and develop a fully functional automatic pet feeder capable of dispensing food based on user-defined feeding schedules and portion sizes.
 The system integrates an Arduino microcontroller, mobile application, IR remote control, food detection sensors, and a custom-designed 3D-printed housing.
 
