@@ -1,0 +1,1803 @@
+/*
+  AUTOMATIC PET FEEDER
+  Combined LCD + IR Remote + RTC + Servo + HX711 Load Cell + Arduino IoT Cloud
+
+  BOARD SELECTION:
+    - Arduino Uno R3 testing:  ENABLE_ARDUINO_CLOUD 0
+    - Arduino Uno R4 WiFi:      ENABLE_ARDUINO_CLOUD 1
+      (Requires the Arduino IoT Cloud-generated thingProperties.h file.)
+
+  REQUIRED LIBRARIES:
+    - LiquidCrystal
+    - IRremote
+    - AlashRTC
+    - Servo
+    - HX711
+*/
+
+#define ENABLE_ARDUINO_CLOUD 1
+
+#include <LiquidCrystal.h>
+#include <IRremote.hpp>
+#include <AlashRTC.h>
+#include <Servo.h>
+#include <HX711.h>
+#include <TimeLib.h>
+
+// Arduino Cloud Schedule bitfield layout (weekly schedule):
+// schedule type is stored in bits 26-29; weekday mask is bits 0-6.
+// Weekday bit order: Sunday=0, Monday=1, ... Saturday=6.
+const uint32_t PETFEED_SCHEDULE_TYPE_MASK = 0x3C000000UL;
+const uint8_t  PETFEED_SCHEDULE_TYPE_SHIFT = 26;
+const uint8_t  PETFEED_SCHEDULE_TYPE_WEEKLY = 2;
+const uint32_t PETFEED_WEEKDAY_MASK = 0x0000007FUL;
+
+#if ENABLE_ARDUINO_CLOUD
+  #include "thingProperties.h"
+#else
+  // Local stand-ins keep the same names as the Arduino IoT Cloud variables.
+  bool FeedNow = false;
+  int PortionSize = 1;
+  float BowlWeight = 0.0;
+  int FoodLevel = 0;
+  bool CloudRTCReady = false;
+  bool CloudHx711Ready = false;
+  bool CloudIRReady = false;
+  bool CloudServoReady = false;
+  bool CloudScheduleSet = false;
+#endif
+
+AlashRTC rtc;
+LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+Servo feederServo;
+HX711 scale;
+
+// ============================================================
+// HARDWARE PINS
+// ============================================================
+const int receiverPin = 7;
+const int backlightPin = 6;
+const int servoPin = 10;
+
+const int HX711_DT = 8;
+const int HX711_SCK = 9;
+
+// ============================================================
+// HARDWARE CALIBRATION / TIMING
+// ============================================================
+const int brightness = 50;
+
+const int SERVO_FORWARD_US = 1300;
+const int SERVO_STOP_US = 1500;
+const unsigned long TIME_PER_PORTION = 7000UL;
+
+float calibrationFactor = 52;
+const float FULL_BOWL_WEIGHT = 75;
+
+const int MIN_PORTIONS = 1;
+const int MAX_PORTIONS = 5;
+
+const unsigned long WEIGHT_INTERVAL = 500UL;
+
+// ============================================================
+// REST MODE SETTINGS
+// ============================================================
+const unsigned long REST_TIMEOUT = 30000UL;       // 30 seconds idle
+const unsigned long REST_DISPLAY_INTERVAL = 10000UL; // Rotate Rest Mode pages every 10 seconds
+const unsigned long REST_NEXT_INFO_INTERVAL = 5000UL; // Alternate countdown and weekday/time every 5 seconds
+
+// ============================================================
+// IR REMOTE BUTTON CODES
+// ============================================================
+const unsigned long MENU_BUTTON = 0x47;
+const unsigned long SELECT_BUTTON = 0x40;
+const unsigned long UP_BUTTON = 0x09;
+const unsigned long DOWN_BUTTON = 0x07;
+const unsigned long BACK_BUTTON = 0x44;
+const unsigned long FORWARD_BUTTON = 0x43;
+
+const unsigned long numberCodes[] = {
+  0x0C,  // 1
+  0x18,  // 2
+  0x5E,  // 3
+  0x08,  // 4
+  0x1C,  // 5
+  0x5A,  // 6
+  0x42,  // 7
+  0x52,  // 8
+  0x4A,  // 9
+  0x16   // 0
+};
+
+// ============================================================
+// CUSTOM LCD CHARACTER
+// ============================================================
+byte bear[8] = {
+  B10001,
+  B11111,
+  B10101,
+  B11111,
+  B11011,
+  B10001,
+  B01110,
+  B00000
+};
+
+// ============================================================
+// LCD MENU
+// ============================================================
+const char* menus[] = {
+  "Set Feed Time",
+  "Set Portion Size",
+  "Feed Now",
+  "Food Snsr Check",
+  "View Status",
+  "Set Current Time",
+  "Calibrate Scale",
+  "System Diag."
+};
+
+const int menuCount = 8;
+int currentMenu = 0;
+bool menuSelected = false;
+
+// ============================================================
+// PORTION SIZE
+// ============================================================
+// portionSize is the value currently being edited on the LCD.
+// savedPortionSize is the last value saved locally.
+// PortionSize is the Arduino IoT Cloud variable (or local stand-in).
+int portionSize = 1;
+int savedPortionSize = 1;
+bool adjustingPortion = false;
+
+// ============================================================
+// FEED TIME (LOCAL RTC SCHEDULE)
+// ============================================================
+byte savedFeedHour = 8;
+byte savedFeedMinute = 0;
+byte editFeedHour = 8;
+byte editFeedMinute = 0;
+bool editingFeedTime = false;
+
+// 0 = hour tens, 1 = hour ones, 2 = minute tens, 3 = minute ones
+byte selectedTimeDigit = 0;
+
+// ============================================================
+// RTC CLOCK EDITING
+// ============================================================
+byte editRTCHour = 0;
+byte editRTCMinute = 0;
+bool editingRTC = false;
+
+// ============================================================
+// LCD MODES
+// ============================================================
+bool confirmingFeed = false;
+bool confirmingTare = false;
+bool sensorCheckActive = false;
+bool diagnosticsScreenActive = false;
+bool tareMessageActive = false;
+unsigned long tareMessageStart = 0;
+const unsigned long TARE_MESSAGE_DURATION = 2000UL;
+
+// ============================================================
+// REST MODE STATE
+// ============================================================
+bool restMode = false;
+unsigned long lastActivityTime = 0;
+unsigned long lastRestDisplayUpdate = 0;
+byte restDisplayPage = 0;
+bool restShowScheduleTime = false;
+unsigned long lastRestNextInfoUpdate = 0;
+bool showRestCountdown = false; // Retained for the standalone next-feed display helper.
+
+// ============================================================
+// LOAD CELL STATE
+// ============================================================
+bool scaleReady = false;
+bool rtcReady = false;
+bool irReady = false;
+bool servoReady = false;
+float weight = 0.0;
+unsigned long lastWeightUpdate = 0;
+
+// ============================================================
+// SERVO / FEEDING STATE
+// ============================================================
+bool feedingActive = false;
+unsigned long feedingStart = 0;
+unsigned long feedingDuration = 0;
+
+// Feeding summary (kept in RAM for the current power session).
+byte lastFeedHour = 0;
+byte lastFeedMinute = 0;
+bool hasFeedingHistory = false;
+unsigned int feedingsToday = 0;
+int feedingSummaryDate = -1;
+unsigned long lastDiagnosticsPageUpdate = 0;
+byte diagnosticsPage = 0;
+
+// ============================================================
+// LOCAL RTC SCHEDULE STATE
+// ============================================================
+int lastLocalFeedDate = -1;
+
+// ============================================================
+// CLOUD SCHEDULE STATE
+// ============================================================
+#if ENABLE_ARDUINO_CLOUD
+bool scheduleWasActive = false;
+bool scheduleFedThisWindow = false;
+
+// Keep the RTC aligned with the Arduino Cloud local clock.
+const unsigned long RTC_SYNC_INTERVAL = 6UL * 60UL * 60UL * 1000UL;
+unsigned long lastRtcSyncMillis = 0;
+bool rtcHasSyncedWithCloud = false;
+bool cloudWasConnectedForRtc = false;
+
+// Publish the hardware/schedule diagnostic flags once per second.
+unsigned long lastCloudDiagnosticsUpdate = 0;
+const unsigned long CLOUD_DIAGNOSTICS_INTERVAL = 1000UL;
+#endif
+
+// ============================================================
+// STARTUP SCREEN STATE
+// ============================================================
+bool welcomeActive = true;
+unsigned long welcomeStart = 0;
+const unsigned long WELCOME_DURATION = 3000UL;
+
+// ============================================================
+// FUNCTION DECLARATIONS
+// ============================================================
+void showMenu();
+void showSelectedMenu();
+void showPortionAdjustment();
+void showPortionSaved();
+void showFeedTimeAdjustment();
+void showFeedTimeSaved();
+void showActiveTimeAdjustment();
+void showFeedConfirmation();
+void showTareConfirmation();
+void showTareResult(bool success);
+void showDispensingMessage();
+void showSensorCheck();
+void showSystemDiagnostics();
+void updateDailyFeedingCountDate();
+void showRTCAdjustment();
+void showRTCTimeSaved();
+void showFeedingComplete();
+void updateRestMode();
+void enterRestMode();
+void wakeFromRestMode();
+void showRestMode();
+void showNextFeedTime();
+bool calculateNextScheduledFeed(int &nextDay, int &minutesRemaining);
+void showNextFeedCountdown();
+void showNextFeedDayTime();
+#if ENABLE_ARDUINO_CLOUD
+bool getCloudWeeklyDayMask(uint8_t &dayMask);
+bool updateCloudScheduleTimeFromLCD(byte newHour, byte newMinute);
+#endif
+
+byte getSelectedDigitMaximum();
+byte getSelectedTimeDigit();
+void setSelectedTimeDigit(byte number);
+void adjustSelectedTimeDigit(int direction);
+
+void startFeeding(const char* source = "Manual");
+void updateFeeding();
+void updateWeight();
+void tareScale();
+void checkLocalFeedingSchedule();
+
+// Serial Monitor helpers
+void serialLogPrefix(const char* level);
+void serialLog(const char* level, const char* message);
+
+#if ENABLE_ARDUINO_CLOUD
+void syncRtcWithCloud();
+void updateCloudDiagnostics();
+void checkFeedingSchedule();
+void onFeedNowChange();
+void onPortionSizeChange();
+void onFeedingScheduleChange();
+void onTareScaleChange();
+#endif
+
+// ============================================================
+// SERIAL MONITOR HELPERS
+// ============================================================
+
+// Prefix each diagnostic with elapsed time since startup.
+void serialLogPrefix(const char* level) {
+  unsigned long totalSeconds = millis() / 1000UL;
+  unsigned long hours = totalSeconds / 3600UL;
+  unsigned long minutes = (totalSeconds % 3600UL) / 60UL;
+  unsigned long seconds = totalSeconds % 60UL;
+
+  Serial.print('[');
+  if (hours < 10) Serial.print('0');
+  Serial.print(hours);
+  Serial.print(':');
+  if (minutes < 10) Serial.print('0');
+  Serial.print(minutes);
+  Serial.print(':');
+  if (seconds < 10) Serial.print('0');
+  Serial.print(seconds);
+  Serial.print(F("] ["));
+  Serial.print(level);
+  Serial.print(F("] "));
+}
+
+void serialLog(const char* level, const char* message) {
+  serialLogPrefix(level);
+  Serial.println(message);
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+  Serial.println(F("Pet feeder starting..."));
+
+  pinMode(backlightPin, OUTPUT);
+  analogWrite(backlightPin, brightness);
+
+  lcd.begin(16, 2);
+  lcd.createChar(0, bear);
+
+  feederServo.attach(servoPin);
+  servoReady = feederServo.attached();
+  feederServo.writeMicroseconds(SERVO_STOP_US);
+
+  scale.begin(HX711_DT, HX711_SCK);
+
+  if (scale.wait_ready_timeout(3000)) {
+    scale.set_scale(calibrationFactor);
+    scale.tare(20);
+    scaleReady = true;
+  } else {
+    scaleReady = false;
+    serialLog("ERROR", "Load cell not detected.");
+  }
+
+  rtc.begin();
+  rtcReady = true;
+
+  if (rtc.lostPower()) {
+    rtc.setFromCompileTime();
+    serialLog("WARN", "RTC lost power; initialized from sketch compile time.");
+  }
+
+  IrReceiver.begin(receiverPin, ENABLE_LED_FEEDBACK);
+  irReady = true;
+
+#if ENABLE_ARDUINO_CLOUD
+  initProperties();
+  ArduinoCloud.begin(ArduinoIoTPreferredConnection);
+  
+  // Reinitialize LCD after Arduino Cloud startup
+  lcd.begin(16, 2);
+  lcd.createChar(0, bear);
+  lcd.clear();
+#else
+#endif
+
+  // Start local/cloud portion values consistently.
+  PortionSize = constrain(PortionSize, MIN_PORTIONS, MAX_PORTIONS);
+  portionSize = PortionSize;
+  savedPortionSize = PortionSize;
+
+  lcd.setCursor(0, 0);
+  lcd.write(byte(0));
+  lcd.print(" AUTO FEEDER");
+  lcd.setCursor(0, 1);
+  lcd.print(" Starting...");
+  welcomeStart = millis();
+  lastActivityTime = welcomeStart;
+
+  serialLog("READY", "System ready.");
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+void loop() {
+#if ENABLE_ARDUINO_CLOUD
+  ArduinoCloud.update();
+  syncRtcWithCloud();
+
+  // Publish the same core status flags shown by the LCD diagnostics menu.
+  if (millis() - lastCloudDiagnosticsUpdate >= CLOUD_DIAGNOSTICS_INTERVAL) {
+    lastCloudDiagnosticsUpdate = millis();
+    updateCloudDiagnostics();
+  }
+#endif
+
+  // Update nonblocking hardware tasks on every loop.
+  updateFeeding();
+
+  if (millis() - lastWeightUpdate >= WEIGHT_INTERVAL) {
+    lastWeightUpdate = millis();
+    updateWeight();
+  }
+
+  // Do not begin processing the menus until the startup screen is finished.
+  if (welcomeActive) {
+    if (millis() - welcomeStart >= WELCOME_DURATION) {
+      welcomeActive = false;
+      lastActivityTime = millis();
+      showMenu();
+    }
+    return;
+  }
+
+  // Reset the daily feeding counter when the RTC date changes.
+  updateDailyFeedingCountDate();
+
+  // Automatic scheduled feeding is controlled only by CloudSchedule.
+  // Do not call checkLocalFeedingSchedule(): it would feed every day and
+  // ignore the weekdays selected in the Cloud Scheduler widget.
+#if ENABLE_ARDUINO_CLOUD
+  checkFeedingSchedule();
+#endif
+
+  // Keep tare success/error feedback visible before refreshing other screens.
+  if (tareMessageActive && millis() - tareMessageStart >= TARE_MESSAGE_DURATION) {
+    tareMessageActive = false;
+    if (sensorCheckActive) showSensorCheck();
+    else showMenu();
+  }
+
+  // System diagnostics rotates through hardware and Cloud status.
+  if (diagnosticsScreenActive && !restMode && !tareMessageActive &&
+      millis() - lastDiagnosticsPageUpdate >= 2000UL) {
+    lastDiagnosticsPageUpdate = millis();
+    diagnosticsPage = (diagnosticsPage + 1) % 3;
+    showSystemDiagnostics();
+  }
+
+  // Refresh the sensor screen while the user is viewing it.
+  if (sensorCheckActive && !restMode && !tareMessageActive) {
+    static unsigned long lastSensorScreenUpdate = 0;
+    if (millis() - lastSensorScreenUpdate >= 1000UL) {
+      lastSensorScreenUpdate = millis();
+      showSensorCheck();
+    }
+  }
+
+  // Rest Mode is non-blocking: servo, RTC, HX711, and Cloud updates
+  // continue running while the LCD displays the sleeping screen.
+  updateRestMode();
+
+  if (IrReceiver.decode()) {
+    auto data = IrReceiver.decodedIRData;
+
+    if (data.protocol == NEC &&
+        !(data.flags & IRDATA_FLAGS_IS_REPEAT)) {
+
+      unsigned long command = data.command;
+      lastActivityTime = millis();
+
+      // The first valid remote press only wakes the display. This avoids
+      // an accidental menu action while the user is trying to wake it.
+      if (restMode) {
+        wakeFromRestMode();
+      } else {
+
+      // --------------------------------------------------------
+      // TIME EDITING: FEED TIME OR RTC CLOCK
+      // --------------------------------------------------------
+      if (editingFeedTime || editingRTC) {
+
+        if (command == SELECT_BUTTON) {
+          if (editingFeedTime) {
+#if ENABLE_ARDUINO_CLOUD
+            // Save the edited time to the Cloud Scheduler while preserving
+            // the existing weekly weekday selections.
+            bool cloudTimeUpdated =
+                updateCloudScheduleTimeFromLCD(editFeedHour, editFeedMinute);
+
+            editingFeedTime = false;
+            lcd.noBlink();
+
+            if (cloudTimeUpdated) {
+              savedFeedHour = editFeedHour;
+              savedFeedMinute = editFeedMinute;
+
+              Serial.print(F("Feed time saved locally and to Cloud: "));
+              if (savedFeedHour < 10) Serial.print('0');
+              Serial.print(savedFeedHour);
+              Serial.print(':');
+              if (savedFeedMinute < 10) Serial.print('0');
+              Serial.println(savedFeedMinute);
+
+              showFeedTimeSaved();
+            } else {
+              Serial.println(F("Feed time was not saved to Cloud."));
+              lcd.clear();
+              lcd.setCursor(0, 0);
+              lcd.print("Cloud update");
+              lcd.setCursor(0, 1);
+              lcd.print("failed - retry");
+            }
+#else
+            savedFeedHour = editFeedHour;
+            savedFeedMinute = editFeedMinute;
+            editingFeedTime = false;
+
+            Serial.print(F("Local feeding time saved: "));
+            if (savedFeedHour < 10) Serial.print('0');
+            Serial.print(savedFeedHour);
+            Serial.print(':');
+            if (savedFeedMinute < 10) Serial.print('0');
+            Serial.println(savedFeedMinute);
+
+            showFeedTimeSaved();
+#endif
+          }
+          else if (editingRTC) {
+            rtc.setTime(
+              rtc.year(),
+              rtc.month(),
+              rtc.day(),
+              editRTCHour,
+              editRTCMinute,
+              0
+            );
+
+            editingRTC = false;
+            serialLog("OK", "Clock time updated.");
+            showRTCTimeSaved();
+          }
+
+          menuSelected = false;
+        }
+        else if (command == MENU_BUTTON) {
+          editingFeedTime = false;
+          editingRTC = false;
+          menuSelected = false;
+          lcd.noBlink();
+          showMenu();
+        }
+        else if (command == BACK_BUTTON) {
+          selectedTimeDigit = (selectedTimeDigit == 0) ? 3 : selectedTimeDigit - 1;
+          showActiveTimeAdjustment();
+        }
+        else if (command == FORWARD_BUTTON) {
+          selectedTimeDigit++;
+          if (selectedTimeDigit > 3) selectedTimeDigit = 0;
+          showActiveTimeAdjustment();
+        }
+        else if (command == UP_BUTTON) {
+          adjustSelectedTimeDigit(1);
+          showActiveTimeAdjustment();
+        }
+        else if (command == DOWN_BUTTON) {
+          adjustSelectedTimeDigit(-1);
+          showActiveTimeAdjustment();
+        }
+        else {
+          for (int i = 0; i < 10; i++) {
+            if (command == numberCodes[i]) {
+              byte number = (i == 9) ? 0 : i + 1;
+              setSelectedTimeDigit(number);
+              showActiveTimeAdjustment();
+              break;
+            }
+          }
+        }
+      }
+
+      // --------------------------------------------------------
+      // PORTION SIZE EDITING
+      // --------------------------------------------------------
+      else if (adjustingPortion) {
+        if (command == SELECT_BUTTON) {
+          savedPortionSize = constrain(portionSize, MIN_PORTIONS, MAX_PORTIONS);
+          portionSize = savedPortionSize;
+          PortionSize = savedPortionSize;
+          adjustingPortion = false;
+
+          Serial.print(F("Portion size saved: "));
+          Serial.println(savedPortionSize);
+          showPortionSaved();
+        }
+        else if (command == MENU_BUTTON) {
+          portionSize = savedPortionSize;
+          adjustingPortion = false;
+          menuSelected = false;
+          showMenu();
+        }
+        else if (command == UP_BUTTON) {
+          if (portionSize < MAX_PORTIONS) portionSize++;
+          showPortionAdjustment();
+        }
+        else if (command == DOWN_BUTTON) {
+          if (portionSize > MIN_PORTIONS) portionSize--;
+          showPortionAdjustment();
+        }
+        else {
+          // The feeder supports portions 1 through 5 only.
+          for (int i = 0; i < 5; i++) {
+            if (command == numberCodes[i]) {
+              portionSize = i + 1;
+              showPortionAdjustment();
+              break;
+            }
+          }
+        }
+      }
+
+      // --------------------------------------------------------
+      // FEED NOW CONFIRMATION
+      // --------------------------------------------------------
+      else if (confirmingFeed) {
+        if (command == SELECT_BUTTON) {
+          confirmingFeed = false;
+          startFeeding("LCD remote");
+          menuSelected = false;
+        }
+        else if (command == MENU_BUTTON) {
+          confirmingFeed = false;
+          menuSelected = false;
+          showMenu();
+        }
+      }
+
+      // --------------------------------------------------------
+      // LOAD CELL TARE CONFIRMATION
+      // --------------------------------------------------------
+      else if (confirmingTare) {
+        if (command == SELECT_BUTTON) {
+          confirmingTare = false;
+          menuSelected = false;
+          tareScale();
+        }
+        else if (command == MENU_BUTTON) {
+          confirmingTare = false;
+          menuSelected = false;
+          showMenu();
+        }
+      }
+
+      // --------------------------------------------------------
+      // INFORMATION / DIAGNOSTICS SCREENS
+      // --------------------------------------------------------
+      else if (diagnosticsScreenActive) {
+        if (command == MENU_BUTTON || command == BACK_BUTTON) {
+          diagnosticsScreenActive = false;
+          menuSelected = false;
+          showMenu();
+        }
+      }
+
+      // --------------------------------------------------------
+      // FOOD SENSOR SCREEN
+      // --------------------------------------------------------
+      else if (sensorCheckActive) {
+        if (command == MENU_BUTTON) {
+          sensorCheckActive = false;
+          menuSelected = false;
+          showMenu();
+        }
+      }
+
+      // --------------------------------------------------------
+      // NORMAL MENU NAVIGATION
+      // --------------------------------------------------------
+      else {
+        if (command == MENU_BUTTON) {
+          currentMenu++;
+          if (currentMenu >= menuCount) currentMenu = 0;
+          menuSelected = false;
+          showMenu();
+        }
+        else if (command == SELECT_BUTTON) {
+          if (currentMenu == 0) {
+            menuSelected = true;
+            editFeedHour = savedFeedHour;
+            editFeedMinute = savedFeedMinute;
+            selectedTimeDigit = 0;
+            editingFeedTime = true;
+            showFeedTimeAdjustment();
+          }
+          else if (currentMenu == 1) {
+            menuSelected = true;
+            portionSize = savedPortionSize;
+            adjustingPortion = true;
+            showPortionAdjustment();
+          }
+          else if (currentMenu == 2) {
+            menuSelected = true;
+            confirmingFeed = true;
+            showFeedConfirmation();
+          }
+          else if (currentMenu == 3) {
+            menuSelected = true;
+            sensorCheckActive = true;
+            showSensorCheck();
+          }
+          else if (currentMenu == 4) {
+            menuSelected = true;
+            showSelectedMenu();
+          }
+          else if (currentMenu == 5) {
+            menuSelected = true;
+            editRTCHour = rtc.hour();
+            editRTCMinute = rtc.minute();
+            selectedTimeDigit = 0;
+            editingRTC = true;
+            showRTCAdjustment();
+          }
+          else if (currentMenu == 6) {
+            menuSelected = true;
+            confirmingTare = true;
+            showTareConfirmation();
+          }
+          else if (currentMenu == 7) {
+            menuSelected = true;
+            diagnosticsScreenActive = true;
+            diagnosticsPage = 0;
+            lastDiagnosticsPageUpdate = millis();
+            showSystemDiagnostics();
+          }
+        }
+      }
+      } // End normal remote handling (not waking from Rest Mode)
+    }
+
+    IrReceiver.resume();
+  }
+}
+
+// ============================================================
+// SERVO FEEDING FUNCTIONS
+// ============================================================
+
+// Shared feeding function for LCD requests, cloud requests, and schedules.
+// The optional source label is used only for Serial Monitor messages.
+void startFeeding(const char* source) {
+
+  if (feedingActive) {
+    return;
+  }
+
+  // Check whether the load cell is available.
+  if (!scaleReady) {
+    serialLog("ERROR", "FEEDING CANCELLED: load cell is unavailable.");
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Scale unavailable");
+    lcd.setCursor(0, 1);
+    lcd.print("Feed cancelled");
+    return;
+  }
+
+  // Skip feeding if the bowl contains more than 25% capacity.
+  const float MAX_ALLOWED_WEIGHT = FULL_BOWL_WEIGHT * 0.25;
+
+  if (weight > MAX_ALLOWED_WEIGHT) {
+    serialLog("INFO", "Feeding skipped: bowl is not empty enough.");
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Food above 25%");
+    lcd.setCursor(0, 1);
+    lcd.print("Feed skipped");
+    return;
+  }
+
+  // Begin feeding.
+  int portions = constrain(PortionSize, MIN_PORTIONS, MAX_PORTIONS);
+
+  PortionSize = portions;
+  portionSize = portions;
+  savedPortionSize = portions;
+
+  feedingDuration = (unsigned long)portions * TIME_PER_PORTION;
+  feedingStart = millis();
+  feedingActive = true;
+
+  restMode = false;
+  lastActivityTime = feedingStart;
+
+  feederServo.writeMicroseconds(SERVO_FORWARD_US);
+
+  serialLog("FEED", "Dispensing started.");
+
+  showDispensingMessage();
+}
+
+void updateFeeding() {
+  if (!feedingActive) return;
+
+  if (millis() - feedingStart >= feedingDuration) {
+    feederServo.writeMicroseconds(SERVO_STOP_US);
+    feedingActive = false;
+    lastActivityTime = millis();
+
+    // Record a feeding only after the dispensing cycle has completed.
+    lastFeedHour = rtc.hour();
+    lastFeedMinute = rtc.minute();
+    hasFeedingHistory = true;
+    feedingsToday++;
+
+    serialLog("FEED", "Dispensing complete.");
+    showFeedingComplete();
+  }
+}
+
+// ============================================================
+// FEEDING SUMMARY DATE MANAGEMENT
+// ============================================================
+
+void updateDailyFeedingCountDate() {
+  int currentDate = rtc.year() * 10000 + rtc.month() * 100 + rtc.day();
+
+  if (feedingSummaryDate != currentDate) {
+    feedingSummaryDate = currentDate;
+    feedingsToday = 0;
+  }
+}
+
+// ============================================================
+// REST MODE FUNCTIONS
+// ============================================================
+
+void updateRestMode() {
+  // Do not enter Rest Mode while feeding or during startup.
+  if (feedingActive || welcomeActive) return;
+
+  if (!restMode && millis() - lastActivityTime >= REST_TIMEOUT) {
+    enterRestMode();
+  }
+
+  if (!restMode) return;
+
+  // Screen 1 alternates between a live countdown and the scheduled
+  // weekday/time, without changing the sleeping face on row 1.
+  if (restDisplayPage == 0 &&
+      millis() - lastRestNextInfoUpdate >= REST_NEXT_INFO_INTERVAL) {
+    lastRestNextInfoUpdate = millis();
+    restShowScheduleTime = !restShowScheduleTime;
+    showRestMode();
+  }
+
+  // Rotate from Screen 1 to the last-feed and daily-summary screens.
+  if (millis() - lastRestDisplayUpdate >= REST_DISPLAY_INTERVAL) {
+    lastRestDisplayUpdate = millis();
+    restDisplayPage = (restDisplayPage + 1) % 3;
+    restShowScheduleTime = false;
+    lastRestNextInfoUpdate = millis();
+    showRestMode();
+  }
+}
+
+void enterRestMode() {
+  restMode = true;
+  restDisplayPage = 0;
+  restShowScheduleTime = false;
+  lastRestDisplayUpdate = millis();
+  lastRestNextInfoUpdate = millis();
+
+  // An idle timeout exits any open submenu or unfinished edit cleanly.
+  editingFeedTime = false;
+  editingRTC = false;
+  adjustingPortion = false;
+  confirmingFeed = false;
+  sensorCheckActive = false;
+  diagnosticsScreenActive = false;
+  menuSelected = false;
+
+  showRestMode();
+
+}
+
+void wakeFromRestMode() {
+  restMode = false;
+  lastActivityTime = millis();
+  showMenu();
+}
+
+void showRestMode() {
+  // The sleeping face and live clock remain on row 1 on every Rest Mode page.
+  lcd.noBlink();
+  lcd.setCursor(0, 0);
+  lcd.print("(-.-) zZz ");
+  if (rtc.hour() < 10) lcd.print('0');
+  lcd.print(rtc.hour());
+  lcd.print(':');
+  if (rtc.minute() < 10) lcd.print('0');
+  lcd.print(rtc.minute());
+  lcd.print(" ");
+
+  if (restDisplayPage == 0) {
+    if (restShowScheduleTime) showNextFeedDayTime();
+    else showNextFeedCountdown();
+  } else if (restDisplayPage == 1) {
+    lcd.setCursor(0, 1);
+    lcd.print("Last: ");
+    if (hasFeedingHistory) {
+      if (lastFeedHour < 10) lcd.print('0');
+      lcd.print(lastFeedHour);
+      lcd.print(':');
+      if (lastFeedMinute < 10) lcd.print('0');
+      lcd.print(lastFeedMinute);
+    } else {
+      lcd.print("--:--");
+    }
+    lcd.print("         ");
+  } else {
+    lcd.setCursor(0, 1);
+    lcd.print("Today: ");
+    lcd.print(feedingsToday);
+    lcd.print(" feedings    ");
+  }
+}
+
+// Finds the next selected weekly occurrence using the Cloud weekday mask.
+// Returns false when no upcoming weekly feed can be determined.
+bool calculateNextScheduledFeed(int &nextDay, int &minutesRemaining) {
+  tmElements_t dateParts;
+  dateParts.Year = CalendarYrToTm(rtc.year());
+  dateParts.Month = rtc.month();
+  dateParts.Day = rtc.day();
+  dateParts.Hour = 12;
+  dateParts.Minute = 0;
+  dateParts.Second = 0;
+
+  int todayIndex = (int)weekday(makeTime(dateParts)) - 1;
+  int currentMinutes = (int)rtc.hour() * 60 + (int)rtc.minute();
+  nextDay = -1;
+  minutesRemaining = -1;
+
+#if ENABLE_ARDUINO_CLOUD
+  uint8_t dayMask = 0;
+  if (!getCloudWeeklyDayMask(dayMask) || dayMask == 0) return false;
+
+  for (int offset = 0; offset < 14; offset++) {
+    int candidateDay = (todayIndex + offset) % 7;
+    if ((dayMask & (1U << candidateDay)) == 0) continue;
+
+    int candidateMinutes = offset * 1440 +
+        (int)savedFeedHour * 60 + (int)savedFeedMinute - currentMinutes;
+    if (candidateMinutes <= 0) continue;
+
+    nextDay = candidateDay;
+    minutesRemaining = candidateMinutes;
+    return true;
+  }
+#else
+  int candidateMinutes = (int)savedFeedHour * 60 +
+      (int)savedFeedMinute - currentMinutes;
+  if (candidateMinutes <= 0) candidateMinutes += 1440;
+  nextDay = (todayIndex + (candidateMinutes > 0 &&
+      ((int)savedFeedHour * 60 + (int)savedFeedMinute) <= currentMinutes ? 1 : 0)) % 7;
+  minutesRemaining = candidateMinutes;
+  return true;
+#endif
+
+  return false;
+}
+
+void showNextFeedCountdown() {
+  int nextDay;
+  int minutesRemaining;
+  lcd.setCursor(0, 1);
+
+  if (!calculateNextScheduledFeed(nextDay, minutesRemaining)) {
+    lcd.print("Next: Not set   ");
+    return;
+  }
+
+  int days = minutesRemaining / 1440;
+  int hours = (minutesRemaining % 1440) / 60;
+  int minutes = minutesRemaining % 60;
+  char line[17];
+
+  if (days > 0) {
+    snprintf(line, sizeof(line), "Next: %dd %dh %dm", days, hours, minutes);
+  } else {
+    snprintf(line, sizeof(line), "Next: %dh %dm", hours, minutes);
+  }
+  lcd.print(line);
+  int length = strlen(line);
+  while (length++ < 16) lcd.print(' ');
+}
+
+void showNextFeedDayTime() {
+  const char* dayNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  int nextDay;
+  int minutesRemaining;
+  lcd.setCursor(0, 1);
+
+  if (!calculateNextScheduledFeed(nextDay, minutesRemaining)) {
+    lcd.print("Next: Not set   ");
+    return;
+  }
+
+  char line[17];
+  snprintf(line, sizeof(line), "Next: %s %02d:%02d",
+           dayNames[nextDay], (int)savedFeedHour, (int)savedFeedMinute);
+  lcd.print(line);
+  int length = strlen(line);
+  while (length++ < 16) lcd.print(' ');
+}
+
+void showNextFeedTime() {
+  char line[17];
+  byte displayHour = savedFeedHour;
+  byte displayMinute = savedFeedMinute;
+
+  if (showRestCountdown) {
+#if ENABLE_ARDUINO_CLOUD
+    uint8_t dayMask = 0;
+
+    if (!getCloudWeeklyDayMask(dayMask) || dayMask == 0) {
+      snprintf(line, sizeof(line), "No weekly feed");
+    } else {
+      // TimeLib weekday(): Sunday=1 ... Saturday=7. Convert to 0-6
+      // to match the Arduino Cloud weekly mask (Sunday bit 0).
+      tmElements_t dateParts;
+      dateParts.Year = CalendarYrToTm(rtc.year());
+      dateParts.Month = rtc.month();
+      dateParts.Day = rtc.day();
+      dateParts.Hour = 12;
+      dateParts.Minute = 0;
+      dateParts.Second = 0;
+
+      int todayIndex = (int)weekday(makeTime(dateParts)) - 1;
+      int currentTotal = (int)rtc.hour() * 60 + (int)rtc.minute();
+      int nextMinutes = -1;
+
+      // Search today and the following six days for the next selected day.
+      for (int offset = 0; offset < 7; offset++) {
+        int candidateDay = (todayIndex + offset) % 7;
+        bool daySelected = (dayMask & (1U << candidateDay)) != 0;
+        if (!daySelected) continue;
+
+        int candidateMinutes = offset * 24 * 60
+                             + (int)displayHour * 60
+                             + (int)displayMinute
+                             - currentTotal;
+
+        // A feed time equal to or earlier than now is the next week's
+        // occurrence, not an immediate feed.
+        if (candidateMinutes <= 0) continue;
+
+        nextMinutes = candidateMinutes;
+        break;
+      }
+
+      // If today's selected time has passed and no later selected day was
+      // found in the first pass, the next occurrence is seven days ahead.
+      if (nextMinutes < 0) {
+        for (int offset = 0; offset < 7; offset++) {
+          int candidateDay = (todayIndex + offset) % 7;
+          if ((dayMask & (1U << candidateDay)) == 0) continue;
+
+          int candidateMinutes = (offset + 7) * 24 * 60
+                               + (int)displayHour * 60
+                               + (int)displayMinute
+                               - currentTotal;
+          if (candidateMinutes > 0) {
+            nextMinutes = candidateMinutes;
+            break;
+          }
+        }
+      }
+
+      if (nextMinutes < 0) {
+        snprintf(line, sizeof(line), "No next feed");
+      } else {
+        int daysRemaining = nextMinutes / (24 * 60);
+        int remainingToday = nextMinutes % (24 * 60);
+        int hoursRemaining = remainingToday / 60;
+        int minsRemaining = remainingToday % 60;
+
+        if (daysRemaining > 0) {
+          // Compact format fits the 16-character LCD.
+          snprintf(line, sizeof(line), "In:%dd %02dh %02dm",
+                   daysRemaining, hoursRemaining, minsRemaining);
+        } else {
+          snprintf(line, sizeof(line), "In: %02dh %02dm",
+                   hoursRemaining, minsRemaining);
+        }
+      }
+    }
+#else
+    // Without Cloud enabled there is no weekday recurrence configuration.
+    int currentTotal = (int)rtc.hour() * 60 + (int)rtc.minute();
+    int nextTotal = (int)savedFeedHour * 60 + (int)savedFeedMinute;
+    int minutesRemaining = nextTotal - currentTotal;
+    if (minutesRemaining <= 0) minutesRemaining += 24 * 60;
+    snprintf(line, sizeof(line), "In: %02dh %02dm",
+             minutesRemaining / 60, minutesRemaining % 60);
+#endif
+  } else {
+    snprintf(line, sizeof(line), "Next: %02d:%02d",
+             (int)displayHour, (int)displayMinute);
+  }
+
+  lcd.setCursor(0, 1);
+  lcd.print(line);
+  int length = strlen(line);
+  while (length++ < 16) lcd.print(' ');
+}
+
+// ============================================================
+// HX711 LOAD CELL FUNCTIONS
+// ============================================================
+
+void updateWeight() {
+  if (!scaleReady || !scale.is_ready()) return;
+
+  weight = scale.get_units(5);
+  if (weight < 0) weight = 0;
+
+  BowlWeight = weight;
+  FoodLevel = constrain(
+    (int)((weight / FULL_BOWL_WEIGHT) * 100.0),
+    0,
+    100
+  );
+}
+
+// Reset the HX711 zero reference without changing the calibration factor.
+// The bowl/platform must be in the intended zero-load condition before tare.
+
+void tareScale() {
+  restMode = false;
+  lastActivityTime = millis();
+
+  // Check whether the HX711 was detected at startup
+  if (!scaleReady) {
+    serialLog("ERROR", "Tare failed: scale unavailable.");
+    showTareResult(false);
+    return;
+  }
+
+  // Don't tare while the feeder is dispensing food
+  if (feedingActive) {
+    serialLog("WARN", "Tare cancelled: feeding is active.");
+    showTareResult(false);
+    return;
+  }
+
+  serialLog("INFO", "Scale tare started.");
+
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Calibrating...");
+  lcd.setCursor(0, 1);
+  lcd.print("Please wait");
+
+  // Wait up to 2 seconds for HX711 to become ready
+  if (!scale.wait_ready_timeout(2000)) {
+    serialLog("ERROR", "Tare failed: scale timeout.");
+    showTareResult(false);
+    return;
+  }
+
+
+  // Average 20 readings to establish zero
+  scale.tare(20);
+
+  // Reset displayed weight values
+  weight = 0.0;
+  BowlWeight = 0.0;
+  FoodLevel = 0;
+
+  serialLog("OK", "Scale zeroed.");
+
+  showTareResult(true);
+}
+
+
+// ============================================================
+// LOCAL RTC SCHEDULE
+// ============================================================
+// This uses the feed time set through the LCD menu. It feeds once per
+// calendar day when the RTC hour and minute match the saved feed time.
+// Rest Mode's time/countdown display is based on this local RTC schedule.
+void checkLocalFeedingSchedule() {
+  int currentDate = rtc.year() * 10000 + rtc.month() * 100 + rtc.day();
+
+  if (rtc.hour() == savedFeedHour &&
+      rtc.minute() == savedFeedMinute &&
+      currentDate != lastLocalFeedDate &&
+      !feedingActive) {
+
+    lastLocalFeedDate = currentDate;
+    startFeeding("Local RTC schedule");
+  }
+}
+
+// ============================================================
+// ARDUINO IOT CLOUD CALLBACKS / SCHEDULER
+// ============================================================
+#if ENABLE_ARDUINO_CLOUD
+
+// Synchronize the AlashRTC clock to Arduino Cloud's local time.
+// Runs immediately after the first Cloud connection, after every reconnect,
+// and then every six hours while connected. The RTC continues running
+// independently whenever the Cloud connection is unavailable.
+void syncRtcWithCloud() {
+  bool cloudConnected = ArduinoCloud.connected();
+
+  if (!cloudConnected) {
+    cloudWasConnectedForRtc = false;
+    return;
+  }
+
+  unsigned long currentMillis = millis();
+  bool justConnected = !cloudWasConnectedForRtc;
+  bool intervalElapsed = rtcHasSyncedWithCloud &&
+                         (currentMillis - lastRtcSyncMillis >= RTC_SYNC_INTERVAL);
+
+  if (!rtcHasSyncedWithCloud || justConnected || intervalElapsed) {
+    unsigned long cloudTime = ArduinoCloud.getLocalTime();
+
+    // Reject an unavailable or obviously invalid timestamp.
+    if (cloudTime > 1700000000UL) {
+      rtc.setUnixTime(cloudTime);
+
+      lastRtcSyncMillis = currentMillis;
+      rtcHasSyncedWithCloud = true;
+
+      serialLog("CLOUD", "Clock synchronized.");
+    }
+  }
+
+  cloudWasConnectedForRtc = true;
+}
+
+void checkFeedingSchedule() {
+  bool scheduleActive = FeedingSchedule.isActive();
+
+  // Original feeding logic
+  if (scheduleActive && !scheduleWasActive) {
+  }
+
+  if (scheduleActive && !scheduleFedThisWindow) {
+    if (!feedingActive) {
+      startFeeding("Cloud schedule");
+    } else {
+    }
+
+    scheduleFedThisWindow = true;
+  }
+
+  if (!scheduleActive && scheduleWasActive) {
+    scheduleFedThisWindow = false;
+  }
+
+  scheduleWasActive = scheduleActive;
+}
+
+
+void onFeedNowChange() {
+  if (FeedNow) {
+    serialLog("CLOUD", "Manual feeding command received from Arduino IoT Cloud.");
+    startFeeding("Arduino IoT Cloud");
+    FeedNow = false;
+  }
+}
+
+void onPortionSizeChange() {
+  // Update all portion-size variables
+  PortionSize = constrain(PortionSize, MIN_PORTIONS, MAX_PORTIONS);
+  portionSize = PortionSize;
+  savedPortionSize = PortionSize;
+
+  serialLog("CLOUD", "Portion size updated.");
+
+  // Do not interrupt an active feeding operation
+  if (feedingActive || tareMessageActive || welcomeActive) {
+    return;
+  }
+
+  // Exit Rest Mode if necessary
+  if (restMode) {
+    restMode = false;
+  }
+
+  // Open the Portion Size menu
+  currentMenu = 1;
+  menuSelected = true;
+  adjustingPortion = true;
+
+  // Clear any conflicting menu states
+  editingFeedTime = false;
+  editingRTC = false;
+  confirmingFeed = false;
+  confirmingTare = false;
+  sensorCheckActive = false;
+  diagnosticsScreenActive = false;
+
+  // Reset inactivity timer
+  lastActivityTime = millis();
+
+  // Display the updated portion size
+  showPortionAdjustment();
+
+}
+
+// Copy the current system diagnostic state into Arduino IoT Cloud variables.
+// These flags report initialization/attachment status, not a full functional
+// self-test of each component.
+void updateCloudDiagnostics() {
+  CloudRTCReady = rtcReady;
+  CloudHx711Ready = scaleReady;
+  CloudIRReady = irReady;
+  CloudServoReady = servoReady && feederServo.attached();
+
+  uint8_t dayMask = 0;
+  CloudScheduleSet =
+      getCloudWeeklyDayMask(dayMask) && dayMask != 0;
+}
+
+bool getCloudWeeklyDayMask(uint8_t &dayMask) {
+  auto cloudSchedule = FeedingSchedule.getCloudValue();
+
+  if (cloudSchedule.frm <= 0) {
+    dayMask = 0;
+    return false;
+  }
+
+  uint32_t scheduleType =
+      (cloudSchedule.msk & PETFEED_SCHEDULE_TYPE_MASK)
+      >> PETFEED_SCHEDULE_TYPE_SHIFT;
+
+  if (scheduleType != PETFEED_SCHEDULE_TYPE_WEEKLY) {
+    dayMask = 0;
+    return false;
+  }
+
+  dayMask = (uint8_t)(cloudSchedule.msk & PETFEED_WEEKDAY_MASK);
+  return true;
+}
+
+// Update only the start time of the existing weekly Cloud Scheduler.
+// The selected weekdays, duration, and recurrence end date are retained.
+bool updateCloudScheduleTimeFromLCD(byte newHour, byte newMinute) {
+  if (!ArduinoCloud.connected() || newHour > 23 || newMinute > 59) {
+    Serial.println(F("Cannot update Cloud schedule: check connection/time."));
+    return false;
+  }
+
+  auto cloudSchedule = FeedingSchedule.getCloudValue();
+  if (cloudSchedule.frm <= 0) {
+    Serial.println(F("No Cloud schedule is configured."));
+    return false;
+  }
+
+  // Keep the existing weekly weekday selections unchanged.
+  uint32_t scheduleType =
+      (cloudSchedule.msk & PETFEED_SCHEDULE_TYPE_MASK) >>
+      PETFEED_SCHEDULE_TYPE_SHIFT;
+  uint8_t dayMask = (uint8_t)(cloudSchedule.msk & PETFEED_WEEKDAY_MASK);
+
+  if (scheduleType != PETFEED_SCHEDULE_TYPE_WEEKLY || dayMask == 0) {
+    Serial.println(F("The Cloud schedule is not a valid weekly schedule."));
+    return false;
+  }
+
+  unsigned long now = ArduinoCloud.getLocalTime();
+  if (now < 1700000000UL) {
+    Serial.println(F("Cloud time is unavailable."));
+    return false;
+  }
+
+  // Find the next future occurrence of the new time on an existing selected day.
+  unsigned long midnight = now -
+      ((unsigned long)hour(now) * SECS_PER_HOUR +
+       (unsigned long)minute(now) * SECS_PER_MIN +
+       (unsigned long)second(now));
+
+  int today = weekday(now) - 1; // Sunday=0 ... Saturday=6
+  unsigned long newStart = 0;
+
+  for (int offset = 0; offset < 7; offset++) {
+    int day = (today + offset) % 7;
+    if (!(dayMask & (1U << day))) continue;
+
+    unsigned long candidate = midnight +
+        (unsigned long)offset * SECS_PER_DAY +
+        (unsigned long)newHour * SECS_PER_HOUR +
+        (unsigned long)newMinute * SECS_PER_MIN;
+
+    if (candidate <= now) continue;
+    if (cloudSchedule.to != 0 && candidate > cloudSchedule.to) continue;
+
+    newStart = candidate;
+    break;
+  }
+
+  if (newStart == 0) {
+    Serial.println(F("No future occurrence found for the selected days."));
+    return false;
+  }
+
+  // Recreate the schedule with the SAME weekdays, duration, and end date.
+  ScheduleWeeklyMask days = {
+    (dayMask & (1U << 0)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 1)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 2)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 3)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 4)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 5)) ? ScheduleState::Active : ScheduleState::Inactive,
+    (dayMask & (1U << 6)) ? ScheduleState::Active : ScheduleState::Inactive
+  };
+
+  auto weeklyConfig = Schedule::createWeeklyScheduleConfiguration(days);
+  Schedule updatedSchedule(
+      (ScheduleTimeType)newStart,
+      (ScheduleTimeType)cloudSchedule.to,
+      (ScheduleTimeType)cloudSchedule.len,
+      weeklyConfig
+  );
+
+  FeedingSchedule = updatedSchedule;
+  ArduinoCloud.push();
+
+  serialLog("CLOUD", "Feeding schedule time updated.");
+
+  return true;
+}
+
+void onFeedingScheduleChange() {
+
+  // Get the Cloud Scheduler configuration
+  auto cloudSchedule = FeedingSchedule.getCloudValue();
+
+  // Check for an invalid or unset schedule
+  if (cloudSchedule.frm <= 0) {
+    Serial.println(F("Cloud feeding schedule is invalid."));
+    return;
+  }
+
+  // Extract the scheduled hour and minute
+  savedFeedHour = hour(cloudSchedule.frm);
+  savedFeedMinute = minute(cloudSchedule.frm);
+
+  serialLog("CLOUD", "Feeding schedule updated.");
+
+  // Refresh the LCD
+  if (restMode) {
+    showNextFeedTime();
+  }
+  else if (currentMenu == 4 && menuSelected) {
+    showSelectedMenu();
+  }
+}
+
+// Cloud dashboard command: TareScale is a READ/WRITE Boolean variable.
+void onTareScaleChange() {
+  if (TareScale) {
+    serialLog("CLOUD", "Tare command received from Arduino IoT Cloud dashboard.");
+    tareScale();
+
+    // Reset the command so the dashboard control can be used again.
+    TareScale = false;
+  }
+}
+
+#endif
+
+// ============================================================
+// TIME DIGIT EDITING FUNCTIONS
+// ============================================================
+
+byte getSelectedDigitMaximum() {
+  byte& activeHour = editingRTC ? editRTCHour : editFeedHour;
+
+  switch (selectedTimeDigit) {
+    case 0: return (activeHour % 10 > 3) ? 1 : 2;
+    case 1: return (activeHour / 10 == 2) ? 3 : 9;
+    case 2: return 5;
+    case 3: return 9;
+  }
+  return 9;
+}
+
+byte getSelectedTimeDigit() {
+  byte& activeHour = editingRTC ? editRTCHour : editFeedHour;
+  byte& activeMinute = editingRTC ? editRTCMinute : editFeedMinute;
+
+  switch (selectedTimeDigit) {
+    case 0: return activeHour / 10;
+    case 1: return activeHour % 10;
+    case 2: return activeMinute / 10;
+    case 3: return activeMinute % 10;
+  }
+  return 0;
+}
+
+void setSelectedTimeDigit(byte number) {
+  byte& activeHour = editingRTC ? editRTCHour : editFeedHour;
+  byte& activeMinute = editingRTC ? editRTCMinute : editFeedMinute;
+
+  if (number > getSelectedDigitMaximum()) return;
+
+  switch (selectedTimeDigit) {
+    case 0: activeHour = number * 10 + (activeHour % 10); break;
+    case 1: activeHour = (activeHour / 10) * 10 + number; break;
+    case 2: activeMinute = number * 10 + (activeMinute % 10); break;
+    case 3: activeMinute = (activeMinute / 10) * 10 + number; break;
+  }
+}
+
+void adjustSelectedTimeDigit(int direction) {
+  byte currentValue = getSelectedTimeDigit();
+  byte maximum = getSelectedDigitMaximum();
+
+  if (direction > 0) {
+    currentValue = (currentValue >= maximum) ? 0 : currentValue + 1;
+  } else {
+    currentValue = (currentValue == 0) ? maximum : currentValue - 1;
+  }
+
+  setSelectedTimeDigit(currentValue);
+}
+
+// ============================================================
+// LCD MENU DISPLAY FUNCTIONS
+// ============================================================
+
+void showMenu() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Select Menu:");
+  lcd.setCursor(0, 1);
+  lcd.print(menus[currentMenu]);
+}
+
+void showSelectedMenu() {
+  lcd.noBlink();
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Feed Time: ");
+  if (savedFeedHour < 10) lcd.print('0');
+  lcd.print(savedFeedHour);
+  lcd.print(':');
+  if (savedFeedMinute < 10) lcd.print('0');
+  lcd.print(savedFeedMinute);
+
+  lcd.setCursor(0, 1);
+  lcd.print("Portion Size: ");
+  lcd.print(savedPortionSize);
+}
+
+void showPortionAdjustment() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Set Portion Size");
+  lcd.setCursor(0, 1);
+  lcd.print("Portion: ");
+  lcd.print(portionSize);
+  lcd.print(" (1-5)");
+}
+
+void showPortionSaved() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Portion saved!");
+  lcd.setCursor(0, 1);
+  lcd.print("Saved: ");
+  lcd.print(savedPortionSize);
+}
+
+void showFeedTimeAdjustment() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Set Feed Time");
+  lcd.setCursor(0, 1);
+  lcd.print("Time: ");
+
+  if (editFeedHour < 10) lcd.print('0');
+  lcd.print(editFeedHour);
+  lcd.print(':');
+  if (editFeedMinute < 10) lcd.print('0');
+  lcd.print(editFeedMinute);
+
+  const byte digitPositions[] = {6, 7, 9, 10};
+  lcd.setCursor(digitPositions[selectedTimeDigit], 1);
+  lcd.blink();
+}
+
+void showActiveTimeAdjustment() {
+  if (editingRTC) showRTCAdjustment();
+  else showFeedTimeAdjustment();
+}
+
+void showFeedTimeSaved() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Feed time saved");
+  lcd.setCursor(0, 1);
+  lcd.print("Time: ");
+  if (savedFeedHour < 10) lcd.print('0');
+  lcd.print(savedFeedHour);
+  lcd.print(':');
+  if (savedFeedMinute < 10) lcd.print('0');
+  lcd.print(savedFeedMinute);
+}
+
+// ============================================================
+// FEED NOW DISPLAY FUNCTIONS
+// ============================================================
+
+void showFeedConfirmation() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Confirm feeding?");
+  lcd.setCursor(0, 1);
+  lcd.print("Portion: ");
+  lcd.print(savedPortionSize);
+}
+
+void showTareConfirmation() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Empty bowl first");
+  lcd.setCursor(0, 1);
+  lcd.print("SELECT = Tare");
+}
+
+void showTareResult(bool success) {
+  tareMessageActive = true;
+  tareMessageStart = millis();
+  lcd.noBlink();
+  lcd.clear();
+
+  if (success) {
+    lcd.setCursor(0, 0);
+    lcd.print("Scale Zeroed!");
+    lcd.setCursor(0, 1);
+    lcd.print("Weight: 0.0 g");
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("Tare failed");
+    lcd.setCursor(0, 1);
+    lcd.print("Check scale/feed");
+  }
+}
+
+void showDispensingMessage() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Dispensing food");
+  lcd.setCursor(0, 1);
+  lcd.print("Please wait...");
+}
+
+void showFeedingComplete() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Feeding complete");
+  lcd.setCursor(0, 1);
+  lcd.print("Enjoy your meal!");
+}
+
+// ============================================================
+// FOOD SENSOR DISPLAY
+// ============================================================
+
+void showSensorCheck() {
+  lcd.noBlink();
+  lcd.clear();
+
+  if (!scaleReady) {
+    lcd.setCursor(0, 0);
+    lcd.print("Scale not ready");
+    lcd.setCursor(0, 1);
+    lcd.print("Check HX711");
+    return;
+  }
+
+  lcd.setCursor(0, 0);
+  lcd.print("Bowl: ");
+  lcd.print(BowlWeight, 1);
+  lcd.print(" g");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Food: ");
+  lcd.print(FoodLevel);
+  lcd.print("% Full");
+}
+
+// ============================================================
+// SYSTEM DIAGNOSTICS SCREEN
+// ============================================================
+
+void showSystemDiagnostics() {
+  lcd.noBlink();
+  lcd.clear();
+
+  if (diagnosticsPage == 0) {
+    lcd.setCursor(0, 0);
+    lcd.print("RTC: ");
+    lcd.print(rtcReady ? "INIT" : "ERROR");
+    lcd.setCursor(0, 1);
+    lcd.print("HX711: ");
+    lcd.print(scaleReady ? "OK" : "ERROR");
+  }
+  else if (diagnosticsPage == 1) {
+    lcd.setCursor(0, 0);
+    lcd.print("IR: ");
+    lcd.print(irReady ? "INIT" : "ERROR");
+    lcd.setCursor(0, 1);
+    lcd.print("Servo: ");
+    lcd.print((servoReady && feederServo.attached()) ? "ATTACHED" : "ERROR");
+  }
+  else {
+    lcd.setCursor(0, 0);
+    lcd.print("Cloud: ");
+#if ENABLE_ARDUINO_CLOUD
+    lcd.print(ArduinoCloud.connected() ? "ONLINE" : "OFFLINE");
+    lcd.setCursor(0, 1);
+    lcd.print("Schedule: ");
+    uint8_t dayMask = 0;
+    lcd.print((getCloudWeeklyDayMask(dayMask) && dayMask != 0) ? "SET" : "NOT SET");
+#else
+    lcd.print("DISABLED");
+    lcd.setCursor(0, 1);
+    lcd.print("Local mode");
+#endif
+  }
+}
+
+// ============================================================
+// RTC CLOCK DISPLAY FUNCTIONS
+// ============================================================
+
+void showRTCAdjustment() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Set Clock Time");
+  lcd.setCursor(0, 1);
+  lcd.print("Time: ");
+
+  if (editRTCHour < 10) lcd.print('0');
+  lcd.print(editRTCHour);
+  lcd.print(':');
+  if (editRTCMinute < 10) lcd.print('0');
+  lcd.print(editRTCMinute);
+
+  const byte digitPositions[] = {6, 7, 9, 10};
+  lcd.setCursor(digitPositions[selectedTimeDigit], 1);
+  lcd.blink();
+}
+
+void showRTCTimeSaved() {
+  lcd.noBlink();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Clock time saved");
+  lcd.setCursor(0, 1);
+  lcd.print("Time: ");
+
+  if (rtc.hour() < 10) lcd.print('0');
+  lcd.print(rtc.hour());
+  lcd.print(':');
+  if (rtc.minute() < 10) lcd.print('0');
+  lcd.print(rtc.minute());
+}
