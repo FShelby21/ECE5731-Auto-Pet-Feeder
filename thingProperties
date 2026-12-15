@@ -1,0 +1,51 @@
+#include <ArduinoIoTCloud.h>
+#include <Arduino_ConnectionHandler.h>
+#include <Arduino_NetworkConfigurator.h>
+#include "configuratorAgents/agents/BLEAgent.h"
+#include "configuratorAgents/agents/SerialAgent.h"
+void onPortionSizeChange();
+void onFeedingScheduleChange();
+void onFeedNowChange();
+void onTareScaleChange();
+
+String NextFeedCountdown;
+float BowlWeight;
+int FoodLevel;
+int PortionSize;
+CloudSchedule FeedingSchedule;
+bool CloudHx711Ready;
+bool CloudIRReady;
+bool CloudRTCReady;
+bool CloudScheduleSet;
+bool CloudServoReady;
+bool FeedNow;
+bool TareScale;
+
+KVStore kvStore;
+BLEAgentClass BLEAgent;
+SerialAgentClass SerialAgent;
+WiFiConnectionHandler ArduinoIoTPreferredConnection; 
+NetworkConfiguratorClass NetworkConfigurator(ArduinoIoTPreferredConnection);
+
+void initProperties(){
+  NetworkConfigurator.addAgent(BLEAgent);
+  NetworkConfigurator.addAgent(SerialAgent);
+  NetworkConfigurator.setStorage(kvStore);
+  // For changing the default reset pin uncomment and set your preferred pin. Use DISABLE_PIN for disabling the reset procedure.
+  //NetworkConfigurator.setReconfigurePin(your_pin);
+  ArduinoCloud.setConfigurator(NetworkConfigurator);
+
+  ArduinoCloud.addProperty(NextFeedCountdown, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(BowlWeight, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(FoodLevel, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(PortionSize, READWRITE, ON_CHANGE, onPortionSizeChange);
+  ArduinoCloud.addProperty(FeedingSchedule, READWRITE, ON_CHANGE, onFeedingScheduleChange);
+  ArduinoCloud.addProperty(CloudHx711Ready, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(CloudIRReady, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(CloudRTCReady, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(CloudScheduleSet, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(CloudServoReady, READ, ON_CHANGE, NULL);
+  ArduinoCloud.addProperty(FeedNow, READWRITE, ON_CHANGE, onFeedNowChange);
+  ArduinoCloud.addProperty(TareScale, READWRITE, ON_CHANGE, onTareScaleChange);
+
+}
